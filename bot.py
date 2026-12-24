@@ -155,10 +155,13 @@ CATEGORIES_CACHE_TTL = 120
 
 user_states = {}          # user_id -> {"step": ..., "data": ...}
 admin_states = {}         # admin_id -> {"step": ..., "data": ...}
-seller_batches = {}       # user_id -> {"cat_id": ..., "videos": [...], "dups": int, "rejected": int, "msg_id": int}
-admin_bulk_batches = {}   # admin_id -> {"cat_id": ..., "videos": [...], "dups": int}
+seller_batches = {}       # user_id -> {"cat_id": ..., "videos": [...], "dups": int, "rejected": int, "status_msg_id": int, ...}
+admin_bulk_batches = {}   # admin_id -> {"cat_id": ..., "videos": [...], "dups": int, "status_msg_id": int, ...}
 active_deliveries = {}    # order_id -> {"paused": bool, "cancelled": bool, "task": Task}
 preview_cleanup_map = {}  # sub_id -> [msg_id, ...]
+processing_locks = set()  # in-memory instant lock against double-click ("sub:ID", "ord:ID", "wd:ID")
+batch_update_tasks = {}   # key -> debounced asyncio.Task for single-message live updates
+batch_locks = {}          # user_id -> asyncio.Lock
 
 TRUST_BADGES = [
     (2000, "👑 VIP Seller"),
@@ -296,6 +299,11 @@ def get_default_settings() -> dict:
         "rules_text": DEFAULT_RULES,
         "moderators": [],
         "extra_admins": [],
+        "live_feed_enabled": True,
+        "daily_bonus_enabled": True,
+        "daily_bonus_amount": 1.0,
+        "daily_streak_bonus": 5.0,
+        "maintenance_mode": False,
     }
 
 
@@ -420,6 +428,51 @@ def get_trust_badge(sold_count: int) -> str:
     return "🥉 Bronze Seller"
 
 
+def make_progress_bar(current: float, total: float, width: int = 8) -> str:
+    if total <= 0:
+        return "▰" * width
+    ratio = max(0.0, min(1.0, float(current) / float(total)))
+    filled = int(round(ratio * width))
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def get_next_trust_info(sold_count: int) -> str:
+    tiers = [(0, "🥉 Bronze"), (100, "🥈 Silver"), (500, "🥇 Gold"), (2000, "👑 VIP Seller")]
+    for idx in range(len(tiers) - 1):
+        low, _ = tiers[idx]
+        nxt_t, nxt_name = tiers[idx + 1]
+        if sold_count < nxt_t:
+            bar = make_progress_bar(sold_count - low, nxt_t - low, width=8)
+            return f"{bar} ({nxt_t - sold_count} টি বাকি → {nxt_name})"
+    return "▰▰▰▰▰▰▰▰ সর্বোচ্চ লেভেল অর্জিত!"
+
+
+def mask_user_label(name: str, uid: int) -> str:
+    """ইউজারকে অন্য ইউজার থেকে সম্পূর্ণ গোপন রাখে (কোনো ID/Username/লিংক নেই)"""
+    clean = (name or "VIP").strip()
+    prefix = clean[:2] + "***" if len(clean) >= 2 else clean[:1] + "***"
+    code = ((int(uid or 0) * 2654435761) >> 16) % 900 + 100
+    return f"{prefix} (#{code})"
+
+
+def log_audit(actor_id: int, action: str, target_id: str, details: str = ""):
+    if db is None:
+        return
+    try:
+        aid = f"LOG{int(time.time() * 1000)}{uuid.uuid4().hex[:3].upper()}"
+        db.collection("market_audit_logs").document(aid).set(
+            {
+                "actor_id": int(actor_id),
+                "action": action,
+                "target_id": str(target_id),
+                "details": str(details)[:160],
+                "ts": time.time(),
+            }
+        )
+    except Exception:
+        pass
+
+
 # ================= ৭. ইউজার, ওয়ালেট, ডুপ্লিকেট ও স্টক হেল্পার =================
 def upsert_user(user, referred_by: int = None) -> dict:
     uid = str(user.id)
@@ -459,6 +512,9 @@ def upsert_user(user, referred_by: int = None) -> dict:
         "is_banned": False,
         "ban_buy": False,
         "ban_sell": False,
+        "live_alerts_on": True,
+        "last_daily_ts": 0.0,
+        "daily_streak": 0,
     }
     if referred_by and int(referred_by) != int(user.id):
         try:
@@ -517,6 +573,34 @@ def deduct_balance_atomic(user_id: int, amount: float) -> bool:
     except Exception as e:
         print(f"⚠️ deduct_balance_atomic error: {e}")
         return False
+
+
+def claim_doc_status_atomic(collection: str, doc_id: str, expected_status: str = "pending", new_status: str = "processing", extra_fields: dict = None):
+    """অ্যাটমিক Firestore ট্রানজেকশনে ডকুমেন্ট লক করে (ডাবল ক্লিক/ডাবল ব্যালেন্স ১০০% অসম্ভব)"""
+    if db is None:
+        return None
+    ref = db.collection(collection).document(str(doc_id))
+
+    @firestore.transactional
+    def _txn(transaction):
+        snap = ref.get(transaction=transaction)
+        if not snap.exists:
+            return None
+        d = snap.to_dict() or {}
+        if d.get("status") != expected_status:
+            return None
+        upd = {"status": new_status}
+        if extra_fields:
+            upd.update(extra_fields)
+        transaction.update(ref, upd)
+        return d
+
+    try:
+        txn = db.transaction()
+        return _txn(txn)
+    except Exception as e:
+        print(f"⚠️ claim_doc_status_atomic error ({collection}/{doc_id}): {e}")
+        return None
 
 
 def make_fingerprint(duration: int, file_size: int) -> str:
@@ -823,23 +907,175 @@ async def post_proof_channel(client: Client, kind: str, data: dict, settings: di
         print(f"⚠️ post_proof_channel error: {e}")
 
 
-# ================= ৯. মেইন মেনু কিবোর্ড ও হোম =================
+async def _broadcast_live_activity(client: Client, kind: str, data: dict, settings: dict):
+    """কেউ ভিডিও কিনলে বা বিক্রি করলে সবার কাছে গোপন পরিচয়ে লাইভ অ্যালার্ট পাঠায় (শুধু এডমিন আসল পরিচয় দেখবে)"""
+    if not settings.get("live_feed_enabled", True) or db is None:
+        return
+    actor_id = int(data.get("user_id", 0))
+    masked = mask_user_label(data.get("user_name", "Member"), actor_id)
+    cat_name = esc(data.get("cat_name", "ভিডিও"))
+    qty = int(data.get("qty", 0))
+    amt = fmt_bdt(data.get("amount", 0))
+
+    if kind == "sell":
+        txt = (
+            f"🟢 <b>লাইভ মার্কেট আপডেট (বিক্রি)</b>\n"
+            f"──────────────────\n"
+            f"📤 এক মেম্বার (<b>{esc(masked)}</b>) এইমাত্র <b>{qty} টি {cat_name}</b> ভিডিও বিক্রি করে "
+            f"<b>{amt}৳</b> আয় করেছেন! 🎉\n"
+            f"<i>🔒 গোপনীয়তার কারণে পরিচয় গোপন রাখা হয়েছে।</i>"
+        )
+    else:
+        txt = (
+            f"🔵 <b>লাইভ মার্কেট আপডেট (ক্রয়)</b>\n"
+            f"──────────────────\n"
+            f"🛒 এক মেম্বার (<b>{esc(masked)}</b>) এইমাত্র <b>{qty} টি {cat_name}</b> ভিডিও কিনেছেন! 🔥\n"
+            f"<i>🔒 গোপনীয়তার কারণে পরিচয় গোপন রাখা হয়েছে।</i>"
+        )
+
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🛒 আমিও কিনবো", callback_data="m_buy"),
+                InlineKeyboardButton("📤 বিক্রি করবো", callback_data="m_sell"),
+            ],
+            [InlineKeyboardButton("🔕 এই অ্যালার্ট বন্ধ করুন", callback_data="mute_live")],
+        ]
+    )
+
+    targets = []
+    try:
+        for doc in db.collection("market_users").stream():
+            u = doc.to_dict() or {}
+            tid = int(u.get("user_id") or doc.id)
+            if tid == actor_id or u.get("is_banned"):
+                continue
+            if u.get("live_alerts_on", True):
+                targets.append(tid)
+    except Exception as e:
+        print(f"⚠️ live activity load error: {e}")
+        return
+
+    for tid in targets:
+        try:
+            await client.send_message(tid, txt, reply_markup=kb, disable_web_page_preview=True)
+        except FloodWait as fw:
+            await asyncio.sleep(int(getattr(fw, "value", 3)) + 1)
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+
+
+def _render_batch_status_text(batch: dict, is_bulk: bool = False, finished: bool = False) -> str:
+    accepted = len(batch.get("videos", []))
+    dups = int(batch.get("dups", 0))
+    rej = int(batch.get("rejected", 0))
+    total_seen = accepted + dups + rej
+    cat_name = esc(batch.get("cat_name", ""))
+    header = "📤 <b>ডাইরেক্ট স্টক আপলোড</b>" if is_bulk else f"📥 <b>ভিডিও আপলোড লাইভ ড্যাশবোর্ড</b>"
+    status_line = "⏳ <i>ভিডিও রিসিভ হচ্ছে... এক মেসেজেই লাইভ আপডেট হবে</i>" if not finished else "✅ <i>সব ভিডিও প্রসেস সম্পন্ন!</i>"
+    lines = [
+        f"{header}",
+        f"╭────────────────────",
+        f"│ 📂 <b>ক্যাটাগরি:</b> {cat_name}",
+        f"│ {status_line}",
+        f"├────────────────────",
+        f"│ 📨 <b>মোট পাঠানো:</b> <b>{total_seen} টি</b>",
+        f"│ ✅ <b>গৃহীত (নতুন):</b> <b>{accepted} টি</b>",
+        f"│ ⚠️ <b>ডুপ্লিকেট বাদ:</b> <b>{dups} টি</b>",
+    ]
+    if not is_bulk:
+        est = round(accepted * float(batch.get("buy_price", 0)), 2)
+        lines.append(f"│ 🚫 <b>ছোট/অযোগ্য বাদ:</b> <b>{rej} টি</b>")
+        lines.append(f"│ 💰 <b>সম্ভাব্য আয়:</b> <b>{fmt_bdt(est)} টাকা</b>")
+    if batch.get("last_note"):
+        lines.append(f"│ ℹ️ <i>{esc(batch['last_note'])}</i>")
+    lines.append("╰────────────────────")
+    if not is_bulk:
+        lines.append("👇 আরও ভিডিও দিন অথবা শেষ হলে <b>এডমিন রিভিউতে পাঠান</b> চাপুন:")
+    else:
+        lines.append("👇 আরও ভিডিও দিন অথবা শেষ হলে <b>স্টকে সেভ করুন</b> চাপুন:")
+    return "\n".join(lines)
+
+
+def _bulk_batch_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("✅ স্টকে সেভ করুন", callback_data="blk_save")],
+            [InlineKeyboardButton("❌ বাতিল", callback_data="blk_cancel")],
+        ]
+    )
+
+
+async def _flush_batch_status(client: Client, uid: int, is_bulk: bool = False):
+    await asyncio.sleep(0.85)
+    key = f"{'blk' if is_bulk else 'sell'}:{uid}"
+    batch_update_tasks.pop(key, None)
+    batch = admin_bulk_batches.get(uid) if is_bulk else seller_batches.get(uid)
+    if not batch:
+        return
+    txt = _render_batch_status_text(batch, is_bulk=is_bulk)
+    kb = _bulk_batch_kb() if is_bulk else _sell_batch_kb()
+    msg_id = batch.get("status_msg_id")
+    if msg_id:
+        try:
+            await client.edit_message_text(uid, msg_id, txt, reply_markup=kb)
+            return
+        except MessageNotModified:
+            return
+        except Exception:
+            pass
+    sent = await safe_send(client, uid, txt, reply_markup=kb)
+    if sent:
+        batch["status_msg_id"] = sent.id
+
+
+async def _notify_batch_status(client: Client, uid: int, is_bulk: bool = False, force_create: bool = False):
+    batch = admin_bulk_batches.get(uid) if is_bulk else seller_batches.get(uid)
+    if not batch:
+        return
+    key = f"{'blk' if is_bulk else 'sell'}:{uid}"
+    if force_create or not batch.get("status_msg_id"):
+        lock = batch_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if not batch.get("status_msg_id"):
+                kb = _bulk_batch_kb() if is_bulk else _sell_batch_kb()
+                sent = await safe_send(client, uid, _render_batch_status_text(batch, is_bulk=is_bulk), reply_markup=kb)
+                if sent:
+                    batch["status_msg_id"] = sent.id
+                return
+    if key not in batch_update_tasks or batch_update_tasks[key].done():
+        batch_update_tasks[key] = asyncio.create_task(_flush_batch_status(client, uid, is_bulk=is_bulk))
+
+
+# ================= ৯. মেইন মেনু কিবোর্ড ও প্রিমিয়াম হোম UI =================
 def build_home_text(user, settings: dict) -> str:
     udoc = get_user_doc(user.id)
     bal = float(udoc.get("balance", 0.0))
     pend = float(udoc.get("pending_balance", 0.0))
+    sold = int(udoc.get("total_sold", 0))
     rate = float(settings.get("usdt_rate", 124.0))
-    badge = get_trust_badge(int(udoc.get("total_sold", 0)))
+    badge = get_trust_badge(sold)
+    cats = get_categories(only_active=True)
+    total_stock = sum(int(c.get("stock_count", 0)) for c in cats)
     welcome = settings.get("welcome_text") or DEFAULT_WELCOME
     return (
-        f"👋 আসসালামু আলাইকুম, <b>{esc(user.first_name)}</b>! ({badge})\n"
-        f"💰 <b>ব্যালেন্স:</b> {fmt_bdt(bal)}৳ (${fmt_usdt(bal, rate)})  |  ⏳ <b>পেন্ডিং:</b> {fmt_bdt(pend)}৳\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
+        f"╭━━━〔 <b>👑 ভিডিও মার্কেটপ্লেস</b> 〕━━━╮\n"
+        f"│ 👋 স্বাগতম, <b>{esc(user.first_name)}</b>\n"
+        f"│ 🏅 <b>লেভেল:</b> {badge}\n"
+        f"│ 💰 <b>ব্যালেন্স:</b> <b>{fmt_bdt(bal)}৳</b> (${fmt_usdt(bal, rate)})\n"
+        f"│ ⏳ <b>পেন্ডিং:</b> {fmt_bdt(pend)}৳\n"
+        f"├────────────────────\n"
+        f"│ 📂 ক্যাটাগরি: <b>{len(cats)}</b>  •  🎬 স্টক: <b>{total_stock:,}</b>\n"
+        f"│ 💱 রেট: <b>১$ = {fmt_bdt(rate)}৳</b>\n"
+        f"╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
         f"{welcome}"
     )
 
 
 def build_home_kb(user_id: int, settings: dict) -> InlineKeyboardMarkup:
+    udoc = get_user_doc(user_id)
+    alert_on = bool(udoc.get("live_alerts_on", True))
     rows = [
         [
             InlineKeyboardButton("🛒 ভিডিও কিনুন", callback_data="m_buy"),
@@ -851,28 +1087,37 @@ def build_home_kb(user_id: int, settings: dict) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("📦 আমার অর্ডার", callback_data="m_orders"),
-            InlineKeyboardButton("🏆 লিডারবোর্ড", callback_data="m_top"),
+            InlineKeyboardButton("🎁 ডেইলি বোনাস", callback_data="m_daily"),
         ],
         [
+            InlineKeyboardButton("🏆 লিডারবোর্ড", callback_data="m_top"),
             InlineKeyboardButton("🤝 রেফারেল আয়", callback_data="m_ref"),
-            InlineKeyboardButton("📜 রেট ও নিয়মাবলী", callback_data="m_rules"),
+        ],
+        [
+            InlineKeyboardButton("📊 লাইভ রেট বোর্ড", callback_data="m_rates"),
+            InlineKeyboardButton("🎟 কুপন যাচাই", callback_data="m_coupon"),
         ],
     ]
     proof_link = settings.get("proof_channel_link", "").strip()
+    alert_btn = InlineKeyboardButton(
+        f"🔔 অ্যালার্ট: {'ON' if alert_on else 'OFF'}", callback_data="m_toggle_alert"
+    )
     if proof_link:
         rows.append(
             [
-                InlineKeyboardButton("📢 পেমেন্ট প্রুফ চ্যানেল", url=make_safe_url(proof_link)),
-                InlineKeyboardButton("🆘 এডমিন সাপোর্ট", callback_data="m_support"),
+                InlineKeyboardButton("📢 পেমেন্ট প্রুফ", url=make_safe_url(proof_link)),
+                alert_btn,
             ]
         )
     else:
-        rows.append(
-            [
-                InlineKeyboardButton("🎟 কুপন যাচাই", callback_data="m_coupon"),
-                InlineKeyboardButton("🆘 এডমিন সাপোর্ট", callback_data="m_support"),
-            ]
-        )
+        rows.append([alert_btn])
+
+    rows.append(
+        [
+            InlineKeyboardButton("📜 রেট ও নিয়মাবলী", callback_data="m_rules"),
+            InlineKeyboardButton("🆘 এডমিন সাপোর্ট", callback_data="m_support"),
+        ]
+    )
 
     if is_admin(user_id):
         rows.append([InlineKeyboardButton("⚙️ এডমিন কন্ট্রোল প্যানেল", callback_data="adm_home")])
@@ -1079,6 +1324,22 @@ async def _finalize_buy_order(client: Client, order: dict, settings: dict):
     # পেমেন্ট প্রুফ চ্যানেলে অটো পোস্ট
     await post_proof_channel(client, "buy", order, settings)
 
+    # লাইভ মার্কেট অ্যাক্টিভিটি ব্রডকাস্ট (পরিচয় গোপন রেখে)
+    asyncio.create_task(
+        _broadcast_live_activity(
+            client,
+            "buy",
+            {
+                "user_id": buyer_id,
+                "user_name": order.get("user_name", "VIP"),
+                "cat_name": order.get("cat_name", "ভিডিও"),
+                "qty": qty,
+                "amount": float(order["final_bdt"]),
+            },
+            settings,
+        )
+    )
+
     # ব্যাকগ্রাউন্ডে ডেলিভারি চালু
     asyncio.create_task(_deliver_videos_task(client, order, videos))
 
@@ -1103,6 +1364,10 @@ async def cmd_start(client: Client, message: Message):
         return
 
     settings = get_settings()
+    if settings.get("maintenance_mode") and not is_reviewer(user.id):
+        await message.reply_text("🛠️ <b>বটটি এখন মেইনটেন্যান্সে আছে!</b>\nকিছুক্ষণ পর আবার চেষ্টা করুন। ধন্যবাদ!")
+        return
+
     if not await check_force_sub(client, user.id):
         link = make_safe_url(settings.get("fsub_channel_link", ""))
         await message.reply_text(
@@ -1195,6 +1460,7 @@ async def show_admin_panel(client: Client, chat_id: int, cb: CallbackQuery = Non
                 InlineKeyboardButton("👮 মডারেটর রোল", callback_data="adm_mods"),
                 InlineKeyboardButton("📣 স্মার্ট ব্রডকাস্ট", callback_data="adm_bc"),
             ],
+            [InlineKeyboardButton("🕵️ অডিট লগ (হিস্ট্রি)", callback_data="adm_audit")],
             [InlineKeyboardButton("🏠 ইউজার মেইন মেনু", callback_data="back_home")],
         ]
     )
@@ -1223,6 +1489,10 @@ async def on_callback(client: Client, cb: CallbackQuery):
     udoc = get_user_doc(uid)
     if udoc.get("is_banned") and not is_admin(uid):
         await cb.answer("🚫 আপনার একাউন্টটি ব্যান করা হয়েছে।", show_alert=True)
+        return
+
+    if s.get("maintenance_mode") and not is_reviewer(uid) and data not in ("mute_live", "m_toggle_alert"):
+        await cb.answer("🛠️ বটে মেইনটেন্যান্স চলছে! কিছুক্ষণ পর আবার চেষ্টা করুন।", show_alert=True)
         return
 
     # --- ডেলিভারি Pause/Resume ---
@@ -1500,6 +1770,23 @@ async def on_callback(client: Client, cb: CallbackQuery):
         if not c:
             return
         await cb.answer("ব্যাচ শুরু হয়েছে! এখন ভিডিও পাঠান।")
+        sent = await safe_send(
+            client,
+            uid,
+            f"📥 <b>ভিডিও আপলোড লাইভ ড্যাশবোর্ড</b>\n"
+            f"╭────────────────────\n"
+            f"│ 📂 <b>ক্যাটাগরি:</b> {esc(c.get('name'))}\n"
+            f"│ ⏳ <i>এখন আপনার ভিডিওগুলো Forward/Send করুন...</i>\n"
+            f"├────────────────────\n"
+            f"│ 📨 <b>মোট পাঠানো:</b> <b>0 টি</b>\n"
+            f"│ ✅ <b>গৃহীত (নতুন):</b> <b>0 টি</b>\n"
+            f"│ ⚠️ <b>ডুপ্লিকেট বাদ:</b> <b>0 টি</b>\n"
+            f"│ 🚫 <b>ছোট/অযোগ্য বাদ:</b> <b>0 টি</b>\n"
+            f"│ 💰 <b>সম্ভাব্য আয়:</b> <b>0 টাকা</b>\n"
+            f"╰────────────────────\n"
+            f"👇 সব ভিডিও দেওয়া হলে <b>এডমিন রিভিউতে পাঠান</b> চাপুন:",
+            reply_markup=_sell_batch_kb(),
+        )
         seller_batches[uid] = {
             "cat_id": cid,
             "cat_name": c.get("name"),
@@ -1509,24 +1796,20 @@ async def on_callback(client: Client, cb: CallbackQuery):
             "seen_fps": set(),
             "dups": 0,
             "rejected": 0,
+            "status_msg_id": sent.id if sent else 0,
+            "last_note": "",
         }
         user_states[uid] = {"step": "sell_upload", "data": {"cat_id": cid}}
-        await safe_edit(
-            cb,
-            f"📥 <b>ভিডিও আপলোড মোড চালু ({esc(c.get('name'))})</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"এখন আপনার কাছে থাকা ভিডিওগুলো এখানে <b>Forward / Send</b> করুন।\n"
-            f"বট ডুপ্লিকেট বাদ দিয়ে প্রতিটির লাইভ হিসাব দেখাবে!\n\n"
-            f"👇 সব ভিডিও দেওয়া শেষ হলে নিচের বাটনে ক্লিক করুন:",
-            _sell_batch_kb(),
-        )
         return
 
     if data == "s_more":
-        await cb.answer("আরও ভিডিও পাঠাতে থাকুন!")
+        await cb.answer("আরও ভিডিও পাঠাতে থাকুন — এই মেসেজেই লাইভ আপডেট হবে!")
         return
 
     if data == "s_cancel":
+        t = batch_update_tasks.pop(f"sell:{uid}", None)
+        if t:
+            t.cancel()
         seller_batches.pop(uid, None)
         user_states.pop(uid, None)
         await cb.answer("❌ ব্যাচ বাতিল করা হয়েছে।")
@@ -1534,6 +1817,9 @@ async def on_callback(client: Client, cb: CallbackQuery):
         return
 
     if data == "s_submit":
+        t = batch_update_tasks.pop(f"sell:{uid}", None)
+        if t:
+            t.cancel()
         batch = seller_batches.get(uid)
         if not batch or not batch.get("videos"):
             await cb.answer("⚠️ এখনো কোনো নতুন ভিডিও পাওয়া যায়নি!", show_alert=True)
@@ -1589,17 +1875,20 @@ async def on_callback(client: Client, cb: CallbackQuery):
         bal = float(udoc.get("balance", 0.0))
         pend = float(udoc.get("pending_balance", 0.0))
         rate = float(s.get("usdt_rate", 124.0))
-        badge = get_trust_badge(int(udoc.get("total_sold", 0)))
+        sold_cnt = int(udoc.get("total_sold", 0))
+        badge = get_trust_badge(sold_cnt)
+        nxt_info = get_next_trust_info(sold_cnt)
         txt = (
             f"💰 <b>আমার ওয়ালেট ও প্রোফাইল</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"🆔 <b>ইউজার আইডি:</b> <code>{uid}</code>\n"
-            f"🏅 <b>সেলার লেভেল:</b> {badge}\n\n"
+            f"🏅 <b>সেলার লেভেল:</b> {badge}\n"
+            f"📈 <b>প্রগ্রেস:</b> {nxt_info}\n\n"
             f"💵 <b>উইথড্রঅ্যাবল ব্যালেন্স:</b> <b>{fmt_bdt(bal)}৳</b> (${fmt_usdt(bal, rate)})\n"
             f"⏳ <b>পেন্ডিং (রিভিউতে):</b> {fmt_bdt(pend)}৳\n"
             f"📈 <b>মোট আয়:</b> {fmt_bdt(udoc.get('total_earned', 0))}৳\n"
             f"🛒 <b>মোট খরচ:</b> {fmt_bdt(udoc.get('total_spent', 0))}৳\n"
-            f"🎬 বিক্রি: <b>{udoc.get('total_sold', 0)}</b> টি | কেনা: <b>{udoc.get('total_bought', 0)}</b> টি\n\n"
+            f"🎬 বিক্রি: <b>{sold_cnt}</b> টি | কেনা: <b>{udoc.get('total_bought', 0)}</b> টি\n\n"
             f"💱 <i>বর্তমান এক্সচেঞ্জ রেট: ১ USDT = {fmt_bdt(rate)}৳</i>"
         )
         await safe_edit(
@@ -1805,6 +2094,99 @@ async def on_callback(client: Client, cb: CallbackQuery):
             "🆘 আপনার সমস্যা বা প্রশ্ন লিখে পাঠান (টেক্সট বা স্ক্রিনশট):",
             InlineKeyboardMarkup([[InlineKeyboardButton("❌ বাতিল", callback_data="back_home")]]),
         )
+        return
+
+    # --- নতুন প্রো ইউজার ফিচার: ডেইলি বোনাস, লাইভ রেট বোর্ড, অ্যালার্ট টগল ---
+    if data == "m_daily":
+        if not s.get("daily_bonus_enabled", True):
+            await cb.answer("এই মুহূর্তে ডেইলি বোনাস বন্ধ আছে।", show_alert=True)
+            return
+        now = time.time()
+        last_ts = float(udoc.get("last_daily_ts", 0.0))
+        if now - last_ts < 86400:
+            rem_h = int((86400 - (now - last_ts)) // 3600)
+            rem_m = int(((86400 - (now - last_ts)) % 3600) // 60)
+            await cb.answer(f"⏳ পরের বোনাস {rem_h}ঘ {rem_m}মি পরে নিতে পারবেন!", show_alert=True)
+            return
+        streak = int(udoc.get("daily_streak", 0))
+        streak = (streak + 1) if (now - last_ts <= 172800 and last_ts > 0) else 1
+        base_b = float(s.get("daily_bonus_amount", 1.0))
+        bonus_amt = base_b
+        streak_msg = ""
+        if streak % 7 == 0:
+            extra = float(s.get("daily_streak_bonus", 5.0))
+            bonus_amt += extra
+            streak_msg = f"\n🔥 <b>৭ দিনের স্ট্রিক বোনাস:</b> +{fmt_bdt(extra)}৳!"
+        if db is not None:
+            db.collection("market_users").document(str(uid)).set(
+                {
+                    "last_daily_ts": now,
+                    "daily_streak": streak,
+                    "balance": firestore.Increment(round(bonus_amt, 2)),
+                    "total_earned": firestore.Increment(round(bonus_amt, 2)),
+                },
+                merge=True,
+            )
+        await cb.answer(f"🎁 +{fmt_bdt(bonus_amt)}৳ ডেইলি বোনাস যোগ হয়েছে!", show_alert=True)
+        await safe_edit(
+            cb,
+            f"🎁 <b>ডেইলি চেক-ইন বোনাস সফল!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"💰 <b>প্রাপ্ত বোনাস:</b> <b>+{fmt_bdt(bonus_amt)} টাকা</b>\n"
+            f"🔥 <b>টানা লগইন স্ট্রিক:</b> <b>{streak} দিন</b>{streak_msg}\n\n"
+            f"প্রতিদিন লগইন করে বোনাস নিন — ৭ম দিনে পাবেন এক্সট্রা রিওয়ার্ড!",
+            InlineKeyboardMarkup([[InlineKeyboardButton("🏠 মেইন মেনু", callback_data="back_home")]]),
+        )
+        return
+
+    if data == "m_rates":
+        await cb.answer()
+        cats = get_categories(only_active=True)
+        rate = float(s.get("usdt_rate", 124.0))
+        lines = [
+            "📊 <b>লাইভ মার্কেট রেট ও স্টক বোর্ড</b>",
+            f"💱 <i>১ USDT = {fmt_bdt(rate)}৳</i>",
+            "━━━━━━━━━━━━━━━━━━",
+        ]
+        if cats:
+            for c in cats:
+                st_cnt = int(c.get("stock_count", 0))
+                buy_p = float(c.get("buy_price", 0))
+                sell_p = float(c.get("sell_price", 0))
+                b_open = "🟢" if c.get("buying_open", True) else "🔴"
+                lines.append(
+                    f"{b_open} <b>{esc(c.get('name'))}</b> — স্টক: <b>{st_cnt:,}</b> টি\n"
+                    f"   └ বিক্রি: <b>{fmt_bdt(buy_p)}৳</b> | কেনা: <b>{fmt_bdt(sell_p)}৳</b>"
+                )
+        else:
+            lines.append("এখনো কোনো ক্যাটাগরি যুক্ত করা হয়নি।")
+        await safe_edit(
+            cb,
+            "\n".join(lines),
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("🛒 কিনুন", callback_data="m_buy"),
+                        InlineKeyboardButton("📤 বিক্রি করুন", callback_data="m_sell"),
+                    ],
+                    [InlineKeyboardButton("🏠 মেইন মেনু", callback_data="back_home")],
+                ]
+            ),
+        )
+        return
+
+    if data == "m_toggle_alert":
+        new_val = not bool(udoc.get("live_alerts_on", True))
+        if db is not None:
+            db.collection("market_users").document(str(uid)).set({"live_alerts_on": new_val}, merge=True)
+        await cb.answer(f"🔔 লাইভ অ্যালার্ট {'চালু (ON)' if new_val else 'বন্ধ (OFF)'} করা হয়েছে!")
+        await safe_edit(cb, build_home_text(user, s), build_home_kb(uid, s))
+        return
+
+    if data == "mute_live":
+        if db is not None:
+            db.collection("market_users").document(str(uid)).set({"live_alerts_on": False}, merge=True)
+        await cb.answer("🔕 লাইভ বাই-সেল অ্যালার্ট বন্ধ করা হয়েছে! মেনু থেকে আবার অন করতে পারবেন।", show_alert=True)
         return
 
     # ================= রিভিউয়ার / মডারেটর ও এডমিন কলব্যাক =================
@@ -2120,22 +2502,29 @@ async def on_callback(client: Client, cb: CallbackQuery):
     if data.startswith("blk_cat|"):
         cid = data.split("|", 1)[1]
         c = get_category(cid)
-        admin_bulk_batches[uid] = {"cat_id": cid, "cat_name": c.get("name"), "videos": [], "seen_uniques": set(), "seen_fps": set(), "dups": 0}
-        admin_states[uid] = {"step": "adm_bulk_upload", "data": {"cat_id": cid}}
         await cb.answer("ডাইরেক্ট আপলোড চালু!")
+        admin_bulk_batches[uid] = {
+            "cat_id": cid,
+            "cat_name": c.get("name"),
+            "videos": [],
+            "seen_uniques": set(),
+            "seen_fps": set(),
+            "dups": 0,
+            "status_msg_id": cb.message.id,
+            "last_note": "",
+        }
+        admin_states[uid] = {"step": "adm_bulk_upload", "data": {"cat_id": cid}}
         await safe_edit(
             cb,
-            f"📤 <b>ডাইরেক্ট স্টক আপলোড ({esc(c.get('name'))})</b>\nভিডিও ফরোয়ার্ড করুন। শেষ হলে নিচের বাটনে চাপুন:",
-            InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton("✅ স্টকে সেভ করুন", callback_data="blk_save")],
-                    [InlineKeyboardButton("❌ বাতিল", callback_data="blk_cancel")],
-                ]
-            ),
+            _render_batch_status_text(admin_bulk_batches[uid], is_bulk=True),
+            _bulk_batch_kb(),
         )
         return
 
     if data == "blk_cancel":
+        t = batch_update_tasks.pop(f"blk:{uid}", None)
+        if t:
+            t.cancel()
         admin_bulk_batches.pop(uid, None)
         admin_states.pop(uid, None)
         await cb.answer("বাতিল হয়েছে।")
@@ -2143,6 +2532,9 @@ async def on_callback(client: Client, cb: CallbackQuery):
         return
 
     if data == "blk_save":
+        t = batch_update_tasks.pop(f"blk:{uid}", None)
+        if t:
+            t.cancel()
         b = admin_bulk_batches.pop(uid, None)
         admin_states.pop(uid, None)
         if not b or not b.get("videos"):
@@ -2150,6 +2542,7 @@ async def on_callback(client: Client, cb: CallbackQuery):
             return
         await cb.answer("স্টকে সেভ হচ্ছে...")
         saved_n = await _commit_videos_to_stock(client, b["cat_id"], b["videos"], seller_id=uid, settings=s)
+        log_audit(uid, "bulk_upload", b["cat_id"], f"{saved_n} videos added to {b['cat_name']}")
         await safe_edit(
             cb,
             f"✅ <b>{saved_n} টি নতুন ভিডিও সরাসরি <u>{esc(b['cat_name'])}</u> স্টকে যুক্ত হয়েছে!</b>",
@@ -2212,10 +2605,16 @@ async def on_callback(client: Client, cb: CallbackQuery):
     if data == "adm_cfg":
         await cb.answer()
         prot = bool(s.get("protect_content", True))
+        live_on = bool(s.get("live_feed_enabled", True))
+        daily_on = bool(s.get("daily_bonus_enabled", True))
+        maint_on = bool(s.get("maintenance_mode", False))
         txt = (
             f"⚙️ <b>জেনারেল, উইথড্র ও প্রটেকশন সেটিংস</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"• ভিডিও ফরোয়ার্ড/ডাউনলোড লক: <b>{'ON 🔒 (Protected)' if prot else 'OFF 🔓 (Open)'}</b>\n"
+            f"• লাইভ বাই-সেল অ্যালার্ট ফিড: <b>{'ON 🔔' if live_on else 'OFF 🔕'}</b>\n"
+            f"• ডেইলি বোনাস: <b>{'ON' if daily_on else 'OFF'}</b> ({fmt_bdt(s.get('daily_bonus_amount', 1))}৳ | ৭ দিন: +{fmt_bdt(s.get('daily_streak_bonus', 5))}৳)\n"
+            f"• মেইনটেন্যান্স মোড: <b>{'ON 🛠️' if maint_on else 'OFF ✅'}</b>\n"
             f"• মিনিমাম উইথড্র: <b>{fmt_bdt(s.get('min_withdraw', 100))}৳</b> | ফি: <b>{s.get('withdraw_fee_pct', 0)}%</b>\n"
             f"• রেফারেল: বায়ার <b>{s.get('ref_buy_pct', 5)}%</b> | সেলার <b>{s.get('ref_sell_pct', 3)}%</b>\n"
             f"• বাল্ক ছাড়: ৫০+ এ <b>{s.get('bulk_discount_50_pct', 5)}%</b> | ১০০+ এ <b>{s.get('bulk_discount_100_pct', 10)}%</b>\n"
@@ -2225,6 +2624,15 @@ async def on_callback(client: Client, cb: CallbackQuery):
         kb = InlineKeyboardMarkup(
             [
                 [InlineKeyboardButton(f"🔒 ফরোয়ার্ড/ডাউনলোড লক: {'ON ✅' if prot else 'OFF ⛔'}", callback_data="cfg_prot")],
+                [
+                    InlineKeyboardButton(f"🔔 লাইভ ফিড: {'ON' if live_on else 'OFF'}", callback_data="cfg_live"),
+                    InlineKeyboardButton(f"🎁 ডেইলি বোনাস: {'ON' if daily_on else 'OFF'}", callback_data="cfg_daily"),
+                ],
+                [
+                    InlineKeyboardButton(f"🛠️ মেইনটেন্যান্স: {'ON' if maint_on else 'OFF'}", callback_data="cfg_maint"),
+                    InlineKeyboardButton("🎁 ডেইলি বোনাস রেট", callback_data="cfg_f|daily_bonus_amount"),
+                    InlineKeyboardButton("🔥 ৭ দিন স্ট্রিক রেট", callback_data="cfg_f|daily_streak_bonus"),
+                ],
                 [
                     InlineKeyboardButton("💸 মিন উইথড্র", callback_data="cfg_f|min_withdraw"),
                     InlineKeyboardButton("💸 উইথড্র ফি %", callback_data="cfg_f|withdraw_fee_pct"),
@@ -2256,6 +2664,48 @@ async def on_callback(client: Client, cb: CallbackQuery):
         await cb.answer("✅ প্রটেক্ট লক টগল হয়েছে!")
         cb.data = "adm_cfg"
         await on_callback(client, cb)
+        return
+
+    if data == "cfg_live":
+        save_settings({"live_feed_enabled": not bool(s.get("live_feed_enabled", True))})
+        await cb.answer("✅ লাইভ ফিড টগল হয়েছে!")
+        cb.data = "adm_cfg"
+        await on_callback(client, cb)
+        return
+
+    if data == "cfg_daily":
+        save_settings({"daily_bonus_enabled": not bool(s.get("daily_bonus_enabled", True))})
+        await cb.answer("✅ ডেইলি বোনাস টগল হয়েছে!")
+        cb.data = "adm_cfg"
+        await on_callback(client, cb)
+        return
+
+    if data == "cfg_maint":
+        save_settings({"maintenance_mode": not bool(s.get("maintenance_mode", False))})
+        await cb.answer("✅ মেইনটেন্যান্স মোড টগল হয়েছে!")
+        cb.data = "adm_cfg"
+        await on_callback(client, cb)
+        return
+
+    if data == "adm_audit":
+        await cb.answer()
+        logs = []
+        if db is not None:
+            try:
+                logs = [d.to_dict() or {} for d in db.collection("market_audit_logs").stream()]
+                logs.sort(key=lambda x: x.get("ts", 0), reverse=True)
+            except Exception:
+                pass
+        lines = ["🕵️ <b>এডমিন অডিট লগ (সর্বশেষ ১৫টি)</b>\n━━━━━━━━━━━━━━━━━━"]
+        if logs:
+            for lg in logs[:15]:
+                lines.append(
+                    f"• <code>{esc(lg.get('target_id'))}</code> — <b>{esc(lg.get('action'))}</b>\n"
+                    f"  └ {esc(lg.get('details'))} (by <code>{lg.get('actor_id')}</code> | {format_bd_time(lg.get('ts'))})"
+                )
+        else:
+            lines.append("এখনো কোনো অডিট লগ নেই।")
+        await safe_edit(cb, "\n".join(lines), InlineKeyboardMarkup([[InlineKeyboardButton("🔙 এডমিন প্যানেল", callback_data="adm_home")]]))
         return
 
     if data.startswith("cfg_f|"):
@@ -2618,70 +3068,101 @@ async def _send_submission_preview(client: Client, admin_uid: int, sid: str):
 async def _approve_submission(client: Client, cb: CallbackQuery, sid: str, approved_qty, settings: dict):
     if db is None:
         return
-    ref = db.collection("market_submissions").document(sid)
-    doc = ref.get()
-    if not doc.exists:
-        await cb.answer("সাবমিশন পাওয়া যায়নি!", show_alert=True)
+    lock_key = f"sub:{sid}"
+    if lock_key in processing_locks:
+        await cb.answer("⚠️ এটি ইতিমধ্যেই প্রসেস হচ্ছে — দ্বিতীয়বার চাপবেন না!", show_alert=True)
         return
-    sub = doc.to_dict() or {}
-    if sub.get("status") != "pending":
-        await cb.answer("ইতিমধ্যেই রিভিউ করা হয়েছে!", show_alert=True)
-        return
+    processing_locks.add(lock_key)
+    try:
+        sub = claim_doc_status_atomic(
+            "market_submissions",
+            sid,
+            expected_status="pending",
+            new_status="processing",
+            extra_fields={"processing_by": cb.from_user.id, "processing_at": time.time()},
+        )
+        if not sub:
+            await cb.answer("⚠️ এটি ইতিমধ্যেই অ্যাপ্রুভ বা রিজেক্ট করা হয়েছে!", show_alert=True)
+            return
 
-    vids = sub.get("videos", [])
-    take_n = len(vids) if approved_qty is None else max(0, min(len(vids), int(approved_qty)))
-    if take_n <= 0:
-        await cb.answer("সংখ্যা ১ বা তার বেশি হতে হবে!", show_alert=True)
-        return
+        vids = sub.get("videos", [])
+        take_n = len(vids) if approved_qty is None else max(0, min(len(vids), int(approved_qty)))
+        if take_n <= 0:
+            db.collection("market_submissions").document(sid).set({"status": "pending"}, merge=True)
+            await cb.answer("সংখ্যা ১ বা তার বেশি হতে হবে!", show_alert=True)
+            return
 
-    await cb.answer("স্টকে যুক্ত করা হচ্ছে...")
-    saved_n = await _commit_videos_to_stock(client, sub["cat_id"], vids[:take_n], int(sub["user_id"]), settings)
-    pay_amt = round(take_n * float(sub["buy_price"]), 2)
-    est_amt = float(sub["est_amount"])
-    seller_id = int(sub["user_id"])
+        await cb.answer("⏳ অ্যাপ্রুভ ও স্টকে সেভ হচ্ছে...")
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
 
-    adjust_user_wallet(seller_id, "pending_balance", -est_amt)
-    adjust_user_wallet(seller_id, "balance", pay_amt)
-    adjust_user_wallet(seller_id, "total_earned", pay_amt)
-    adjust_user_wallet(seller_id, "total_sold", saved_n)
+        saved_n = await _commit_videos_to_stock(client, sub["cat_id"], vids[:take_n], int(sub["user_id"]), settings)
+        pay_amt = round(take_n * float(sub["buy_price"]), 2)
+        est_amt = float(sub["est_amount"])
+        seller_id = int(sub["user_id"])
 
-    ref.set(
-        {
-            "status": "approved" if take_n == len(vids) else "partial",
-            "approved_qty": take_n,
-            "saved_qty": saved_n,
-            "paid_amount": pay_amt,
-            "reviewed_at": time.time(),
-            "reviewed_by": cb.from_user.id,
-        },
-        merge=True,
-    )
+        adjust_user_wallet(seller_id, "pending_balance", -est_amt)
+        adjust_user_wallet(seller_id, "balance", pay_amt)
+        adjust_user_wallet(seller_id, "total_earned", pay_amt)
+        adjust_user_wallet(seller_id, "total_sold", saved_n)
 
-    # রেফারেল সেলার বোনাস
-    sdoc = get_user_doc(seller_id)
-    ref_id = sdoc.get("referred_by")
-    if ref_id and settings.get("referral_enabled", True):
-        pct = float(settings.get("ref_sell_pct", 3.0))
-        bonus = round(pay_amt * pct / 100.0, 2)
-        if bonus > 0:
-            adjust_user_wallet(int(ref_id), "balance", bonus)
-            adjust_user_wallet(int(ref_id), "total_earned", bonus)
-            adjust_user_wallet(int(ref_id), "referral_earnings", bonus)
-            await safe_send(client, int(ref_id), f"🎉 আপনার রেফার করা সেলারের ভিডিও অ্যাপ্রুভ হয়েছে! <b>+{fmt_bdt(bonus)}৳</b> বোনাস যোগ হয়েছে।")
+        db.collection("market_submissions").document(sid).set(
+            {
+                "status": "approved" if take_n == len(vids) else "partial",
+                "approved_qty": take_n,
+                "saved_qty": saved_n,
+                "paid_amount": pay_amt,
+                "reviewed_at": time.time(),
+                "reviewed_by": cb.from_user.id,
+            },
+            merge=True,
+        )
+        log_audit(cb.from_user.id, "approve_sub", sid, f"{take_n} vids, +{fmt_bdt(pay_amt)} BDT")
 
-    await safe_send(
-        client,
-        seller_id,
-        f"🎉 <b>অভিনন্দন! আপনার ভিডিও ব্যাচ অ্যাপ্রুভ হয়েছে!</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"🆔 Submission: <code>{sid}</code>\n"
-        f"📂 ক্যাটাগরি: {esc(sub.get('cat_name'))}\n"
-        f"✅ অ্যাপ্রুভড: <b>{take_n}/{len(vids)} টি</b>\n"
-        f"💰 ওয়ালেটে যোগ হয়েছে: <b>+{fmt_bdt(pay_amt)} টাকা</b>\n\n"
-        f"এখনই <b>💸 টাকা তুলুন</b> বা <b>🛒 ভিডিও কিনুন</b> অপশন ব্যবহার করতে পারেন!",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💰 আমার ওয়ালেট", callback_data="m_wallet")]]),
-    )
-    await safe_edit(cb, f"✅ <code>{sid}</code> অ্যাপ্রুভ সম্পন্ন! ({take_n} টি → {fmt_bdt(pay_amt)}৳ যোগ হয়েছে)")
+        # রেফারেল সেলার বোনাস
+        sdoc = get_user_doc(seller_id)
+        ref_id = sdoc.get("referred_by")
+        if ref_id and settings.get("referral_enabled", True):
+            pct = float(settings.get("ref_sell_pct", 3.0))
+            bonus = round(pay_amt * pct / 100.0, 2)
+            if bonus > 0:
+                adjust_user_wallet(int(ref_id), "balance", bonus)
+                adjust_user_wallet(int(ref_id), "total_earned", bonus)
+                adjust_user_wallet(int(ref_id), "referral_earnings", bonus)
+                await safe_send(client, int(ref_id), f"🎉 আপনার রেফার করা সেলারের ভিডিও অ্যাপ্রুভ হয়েছে! <b>+{fmt_bdt(bonus)}৳</b> বোনাস যোগ হয়েছে।")
+
+        await safe_send(
+            client,
+            seller_id,
+            f"🎉 <b>অভিনন্দন! আপনার ভিডিও ব্যাচ অ্যাপ্রুভ হয়েছে!</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 Submission: <code>{sid}</code>\n"
+            f"📂 ক্যাটাগরি: {esc(sub.get('cat_name'))}\n"
+            f"✅ অ্যাপ্রুভড: <b>{take_n}/{len(vids)} টি</b>\n"
+            f"💰 ওয়ালেটে যোগ হয়েছে: <b>+{fmt_bdt(pay_amt)} টাকা</b>\n\n"
+            f"এখনই <b>💸 টাকা তুলুন</b> বা <b>🛒 ভিডিও কিনুন</b> অপশন ব্যবহার করতে পারেন!",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💰 আমার ওয়ালেট", callback_data="m_wallet")]]),
+        )
+        # লাইভ অ্যাক্টিভিটি ব্রডকাস্ট (পরিচয় গোপন রেখে)
+        asyncio.create_task(
+            _broadcast_live_activity(
+                client,
+                "sell",
+                {
+                    "user_id": seller_id,
+                    "user_name": sub.get("user_name", "VIP"),
+                    "cat_name": sub.get("cat_name", "ভিডিও"),
+                    "qty": take_n,
+                    "amount": pay_amt,
+                },
+                settings,
+            )
+        )
+        await safe_edit(cb, f"✅ <code>{sid}</code> অ্যাপ্রুভ সম্পন্ন! ({take_n} টি → {fmt_bdt(pay_amt)}৳ যোগ হয়েছে)")
+    finally:
+        processing_locks.discard(lock_key)
 
 
 async def _send_order_review_card(client: Client, admin_uid: int, o: dict, s: dict):
@@ -2717,41 +3198,57 @@ async def _send_order_review_card(client: Client, admin_uid: int, o: dict, s: di
 async def _approve_order(client: Client, cb: CallbackQuery, oid: str, s: dict):
     if db is None:
         return
-    ref = db.collection("market_orders").document(oid)
-    doc = ref.get()
-    if not doc.exists:
-        await cb.answer("অর্ডার পাওয়া যায়নি!", show_alert=True)
+    lock_key = f"ord:{oid}"
+    if lock_key in processing_locks:
+        await cb.answer("⚠️ এই অর্ডারটি ইতিমধ্যেই প্রসেস হচ্ছে!", show_alert=True)
         return
-    o = doc.to_dict() or {}
-    if o.get("status") != "pending":
-        await cb.answer("ইতিমধ্যেই রিভিউ করা হয়েছে!", show_alert=True)
-        return
-    ref.set({"status": "approved", "reviewed_at": time.time(), "reviewed_by": cb.from_user.id}, merge=True)
-    if o.get("trx_id"):
-        mark_trx_used(o["trx_id"], oid, int(o["user_id"]))
-    if o.get("coupon_code"):
-        db.collection("market_coupons").document(o["coupon_code"]).set(
-            {"used_count": firestore.Increment(1)}, merge=True
-        )
-    await cb.answer("✅ অর্ডার অ্যাপ্রুভ হয়েছে!", show_alert=True)
-    if o.get("kind") == "deposit":
-        amt = float(o["final_bdt"])
-        adjust_user_wallet(int(o["user_id"]), "balance", amt)
-        await post_proof_channel(client, "deposit", o, s)
-        await safe_send(
-            client,
-            int(o["user_id"]),
-            f"✅ <b>আপনার ডিপোজিট অ্যাপ্রুভ হয়েছে!</b>\n💰 ওয়ালেটে <b>+{fmt_bdt(amt)}৳</b> যোগ হয়েছে।",
-        )
-    else:
-        await _finalize_buy_order(client, o, s)
+    processing_locks.add(lock_key)
     try:
-        if cb.message.photo:
-            await cb.message.edit_caption((cb.message.caption or "") + "\n\n✅ <b>APPROVED</b>")
+        o = claim_doc_status_atomic(
+            "market_orders",
+            oid,
+            expected_status="pending",
+            new_status="approved",
+            extra_fields={"reviewed_at": time.time(), "reviewed_by": cb.from_user.id},
+        )
+        if not o:
+            await cb.answer("⚠️ এই অর্ডারটি ইতিমধ্যেই অ্যাপ্রুভ বা রিজেক্ট হয়েছে!", show_alert=True)
+            return
+
+        if o.get("trx_id"):
+            mark_trx_used(o["trx_id"], oid, int(o["user_id"]))
+        if o.get("coupon_code"):
+            db.collection("market_coupons").document(o["coupon_code"]).set(
+                {"used_count": firestore.Increment(1)}, merge=True
+            )
+        log_audit(cb.from_user.id, "approve_order", oid, f"{o.get('kind')} {fmt_bdt(o.get('final_bdt'))} BDT")
+        await cb.answer("✅ অর্ডার অ্যাপ্রুভ হয়েছে!", show_alert=True)
+        try:
+            await cb.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+        if o.get("kind") == "deposit":
+            amt = float(o["final_bdt"])
+            adjust_user_wallet(int(o["user_id"]), "balance", amt)
+            await post_proof_channel(client, "deposit", o, s)
+            await safe_send(
+                client,
+                int(o["user_id"]),
+                f"✅ <b>আপনার ডিপোজিট অ্যাপ্রুভ হয়েছে!</b>\n💰 ওয়ালেটে <b>+{fmt_bdt(amt)}৳</b> যোগ হয়েছে।",
+            )
         else:
-            await cb.message.edit_text((cb.message.text or "") + "\n\n✅ <b>APPROVED</b>")
-    except Exception:
-        pass
+            await _finalize_buy_order(client, o, s)
+
+        try:
+            if cb.message.photo:
+                await cb.message.edit_caption((cb.message.caption or "") + "\n\n✅ <b>APPROVED</b>", reply_markup=None)
+            else:
+                await cb.message.edit_text((cb.message.text or "") + "\n\n✅ <b>APPROVED</b>", reply_markup=None)
+        except Exception:
+            pass
+    finally:
+        processing_locks.discard(lock_key)
 
 
 async def _send_wd_review_card(client: Client, admin_uid: int, w: dict, s: dict):
@@ -2873,29 +3370,28 @@ async def handle_private(client: Client, message: Message):
         step = st["step"]
         sd = st["data"]
 
-        # ১) ডাইরেক্ট স্টক আপলোড
+        # ১) ডাইরেক্ট স্টক আপলোড (একই মেসেজে লাইভ আপডেট)
         if step == "adm_bulk_upload" and is_admin(uid):
             meta = extract_video_meta(message)
-            if not meta:
-                await message.reply_text("⚠️ শুধুমাত্র ভিডিও ফাইল পাঠান।")
-                return
             b = admin_bulk_batches.get(uid)
             if not b:
+                return
+            if not meta:
+                b["last_note"] = "শুধুমাত্র ভিডিও ফাইল পাঠান"
+                await _notify_batch_status(client, uid, is_bulk=True)
                 return
             fuid = meta["file_unique_id"]
             fp = make_fingerprint(meta["duration"], meta["file_size"])
             if fuid in b["seen_uniques"] or (meta["duration"] > 0 and fp in b["seen_fps"]) or is_video_duplicate(fuid, meta["duration"], meta["file_size"]):
                 b["dups"] += 1
-                await message.reply_text(f"⚠️ ডুপ্লিকেট বাদ! মোট নতুন: {len(b['videos'])} | ডুপ: {b['dups']}")
+                b["last_note"] = "সর্বশেষ ডুপ্লিকেট বাদ পড়েছে"
+                await _notify_batch_status(client, uid, is_bulk=True)
                 return
             b["seen_uniques"].add(fuid)
             b["seen_fps"].add(fp)
             b["videos"].append(meta)
-            if len(b["videos"]) == 1 or len(b["videos"]) % 10 == 0:
-                await message.reply_text(
-                    f"✅ গৃহীত: <b>{len(b['videos'])}</b> টি | ডুপ: {b['dups']}",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ স্টকে সেভ করুন", callback_data="blk_save")]]),
-                )
+            b["last_note"] = ""
+            await _notify_batch_status(client, uid, is_bulk=True)
             return
 
         if step == "sub_partial":
@@ -2904,46 +3400,76 @@ async def handle_private(client: Client, message: Message):
                 await message.reply_text("❌ সঠিক সংখ্যা লিখুন।")
                 return
             admin_states.pop(uid, None)
-            # সিমুলেটেড কলব্যাক এডাপ্টার ছাড়াই সরাসরি আপডেট
             sid = sd["sub_id"]
-            doc = db.collection("market_submissions").document(sid).get() if db is not None else None
-            if not doc or not doc.exists:
-                await message.reply_text("সাবমিশন পাওয়া যায়নি।")
+            lock_key = f"sub:{sid}"
+            if lock_key in processing_locks:
+                await message.reply_text("⚠️ এটি ইতিমধ্যেই প্রসেস হচ্ছে!")
                 return
-            sub = doc.to_dict() or {}
-            if sub.get("status") != "pending":
-                await message.reply_text("ইতিমধ্যেই রিভিউ করা হয়েছে।")
-                return
-            vids = sub.get("videos", [])
-            take_n = max(1, min(len(vids), int(txt)))
-            saved_n = await _commit_videos_to_stock(client, sub["cat_id"], vids[:take_n], int(sub["user_id"]), s)
-            pay_amt = round(take_n * float(sub["buy_price"]), 2)
-            adjust_user_wallet(int(sub["user_id"]), "pending_balance", -float(sub["est_amount"]))
-            adjust_user_wallet(int(sub["user_id"]), "balance", pay_amt)
-            adjust_user_wallet(int(sub["user_id"]), "total_earned", pay_amt)
-            adjust_user_wallet(int(sub["user_id"]), "total_sold", saved_n)
-            db.collection("market_submissions").document(sid).set(
-                {"status": "partial", "approved_qty": take_n, "saved_qty": saved_n, "paid_amount": pay_amt, "reviewed_at": time.time(), "reviewed_by": uid},
-                merge=True,
-            )
-            await safe_send(client, int(sub["user_id"]), f"✂️ আপনার ব্যাচ <code>{sid}</code> আংশিক অ্যাপ্রুভ হয়েছে: <b>{take_n}/{len(vids)} টি</b> (+{fmt_bdt(pay_amt)}৳ ওয়ালেটে যোগ হয়েছে)।")
-            await message.reply_text(f"✅ আংশিক অ্যাপ্রুভ সম্পন্ন: {take_n} টি → {fmt_bdt(pay_amt)}৳")
+            processing_locks.add(lock_key)
+            try:
+                sub = claim_doc_status_atomic(
+                    "market_submissions",
+                    sid,
+                    expected_status="pending",
+                    new_status="processing",
+                    extra_fields={"processing_by": uid, "processing_at": time.time()},
+                )
+                if not sub:
+                    await message.reply_text("⚠️ এটি ইতিমধ্যেই রিভিউ করা হয়েছে।")
+                    return
+                vids = sub.get("videos", [])
+                take_n = max(1, min(len(vids), int(txt)))
+                saved_n = await _commit_videos_to_stock(client, sub["cat_id"], vids[:take_n], int(sub["user_id"]), s)
+                pay_amt = round(take_n * float(sub["buy_price"]), 2)
+                adjust_user_wallet(int(sub["user_id"]), "pending_balance", -float(sub["est_amount"]))
+                adjust_user_wallet(int(sub["user_id"]), "balance", pay_amt)
+                adjust_user_wallet(int(sub["user_id"]), "total_earned", pay_amt)
+                adjust_user_wallet(int(sub["user_id"]), "total_sold", saved_n)
+                db.collection("market_submissions").document(sid).set(
+                    {"status": "partial", "approved_qty": take_n, "saved_qty": saved_n, "paid_amount": pay_amt, "reviewed_at": time.time(), "reviewed_by": uid},
+                    merge=True,
+                )
+                log_audit(uid, "partial_sub", sid, f"{take_n}/{len(vids)} vids, +{fmt_bdt(pay_amt)} BDT")
+                await safe_send(client, int(sub["user_id"]), f"✂️ আপনার ব্যাচ <code>{sid}</code> আংশিক অ্যাপ্রুভ হয়েছে: <b>{take_n}/{len(vids)} টি</b> (+{fmt_bdt(pay_amt)}৳ ওয়ালেটে যোগ হয়েছে)।")
+                asyncio.create_task(
+                    _broadcast_live_activity(
+                        client,
+                        "sell",
+                        {"user_id": int(sub["user_id"]), "user_name": sub.get("user_name", "VIP"), "cat_name": sub.get("cat_name", "ভিডিও"), "qty": take_n, "amount": pay_amt},
+                        s,
+                    )
+                )
+                await message.reply_text(f"✅ আংশিক অ্যাপ্রুভ সম্পন্ন: {take_n} টি → {fmt_bdt(pay_amt)}৳")
+            finally:
+                processing_locks.discard(lock_key)
             return
 
         if step == "sub_reject":
             reason = (message.text or "মানসম্মত নয়").strip()
             sid = sd["sub_id"]
             admin_states.pop(uid, None)
-            if db is not None:
-                ref = db.collection("market_submissions").document(sid)
-                doc = ref.get()
-                if doc.exists:
-                    sub = doc.to_dict() or {}
-                    if sub.get("status") == "pending":
-                        adjust_user_wallet(int(sub["user_id"]), "pending_balance", -float(sub["est_amount"]))
-                        ref.set({"status": "rejected", "reject_reason": reason, "reviewed_at": time.time(), "reviewed_by": uid}, merge=True)
-                        await safe_send(client, int(sub["user_id"]), f"❌ আপনার ভিডিও ব্যাচ <code>{sid}</code> রিজেক্ট হয়েছে।\nকারণ: {esc(reason)}")
-            await message.reply_text(f"✅ ব্যাচ <code>{sid}</code> রিজেক্ট করা হয়েছে।")
+            lock_key = f"sub:{sid}"
+            if lock_key in processing_locks:
+                await message.reply_text("⚠️ এটি ইতিমধ্যেই প্রসেস হচ্ছে!")
+                return
+            processing_locks.add(lock_key)
+            try:
+                sub = claim_doc_status_atomic(
+                    "market_submissions",
+                    sid,
+                    expected_status="pending",
+                    new_status="rejected",
+                    extra_fields={"reject_reason": reason, "reviewed_at": time.time(), "reviewed_by": uid},
+                )
+                if sub:
+                    adjust_user_wallet(int(sub["user_id"]), "pending_balance", -float(sub["est_amount"]))
+                    log_audit(uid, "reject_sub", sid, reason)
+                    await safe_send(client, int(sub["user_id"]), f"❌ আপনার ভিডিও ব্যাচ <code>{sid}</code> রিজেক্ট হয়েছে।\nকারণ: {esc(reason)}")
+                    await message.reply_text(f"✅ ব্যাচ <code>{sid}</code> রিজেক্ট করা হয়েছে।")
+                else:
+                    await message.reply_text("⚠️ এটি ইতিমধ্যেই রিভিউ করা হয়েছে।")
+            finally:
+                processing_locks.discard(lock_key)
             return
 
         if step == "msg_user":
@@ -2962,50 +3488,64 @@ async def handle_private(client: Client, message: Message):
                 oid = sd["order_id"]
                 reason = (message.text or "পেমেন্ট পাওয়া যায়নি").strip()
                 admin_states.pop(uid, None)
-                if db is not None:
-                    ref = db.collection("market_orders").document(oid)
-                    doc = ref.get()
-                    if doc.exists:
-                        o = doc.to_dict() or {}
-                        ref.set({"status": "rejected", "reject_reason": reason, "reviewed_at": time.time()}, merge=True)
-                        await safe_send(client, int(o["user_id"]), f"❌ অর্ডার <code>{oid}</code> রিজেক্ট হয়েছে।\nকারণ: {esc(reason)}")
-                await message.reply_text("✅ অর্ডার রিজেক্ট হয়েছে।")
+                o = claim_doc_status_atomic(
+                    "market_orders",
+                    oid,
+                    expected_status="pending",
+                    new_status="rejected",
+                    extra_fields={"reject_reason": reason, "reviewed_at": time.time(), "reviewed_by": uid},
+                )
+                if o:
+                    log_audit(uid, "reject_order", oid, reason)
+                    await safe_send(client, int(o["user_id"]), f"❌ অর্ডার <code>{oid}</code> রিজেক্ট হয়েছে।\nকারণ: {esc(reason)}")
+                    await message.reply_text("✅ অর্ডার রিজেক্ট হয়েছে।")
+                else:
+                    await message.reply_text("⚠️ অর্ডারটি ইতিমধ্যেই রিভিউ করা হয়েছে।")
                 return
 
             if step == "wd_paid_trx":
                 wid = sd["wd_id"]
                 trx = (message.text or "Paid").strip()
                 admin_states.pop(uid, None)
-                if db is not None:
-                    ref = db.collection("market_withdrawals").document(wid)
-                    doc = ref.get()
-                    if doc.exists:
-                        w = doc.to_dict() or {}
-                        ref.set({"status": "paid", "payout_trx": trx, "reviewed_at": time.time()}, merge=True)
-                        w["payout_trx"] = trx
-                        await post_proof_channel(client, "withdraw", w, s)
-                        await safe_send(
-                            client,
-                            int(w["user_id"]),
-                            f"✅ <b>আপনার উইথড্র পেমেন্ট সম্পন্ন হয়েছে!</b>\n🆔 <code>{wid}</code>\n💵 পরিমাণ: <b>{fmt_bdt(w['net_amount'])}৳</b>\n🧾 TrxID: <code>{esc(trx)}</code>",
-                        )
-                await message.reply_text("✅ পেআউট সম্পন্ন ও প্রুফ চ্যানেলে পোস্ট হয়েছে!")
+                w = claim_doc_status_atomic(
+                    "market_withdrawals",
+                    wid,
+                    expected_status="pending",
+                    new_status="paid",
+                    extra_fields={"payout_trx": trx, "reviewed_at": time.time(), "reviewed_by": uid},
+                )
+                if w:
+                    w["payout_trx"] = trx
+                    log_audit(uid, "pay_withdraw", wid, f"{fmt_bdt(w.get('net_amount'))} BDT ({trx})")
+                    await post_proof_channel(client, "withdraw", w, s)
+                    await safe_send(
+                        client,
+                        int(w["user_id"]),
+                        f"✅ <b>আপনার উইথড্র পেমেন্ট সম্পন্ন হয়েছে!</b>\n🆔 <code>{wid}</code>\n💵 পরিমাণ: <b>{fmt_bdt(w['net_amount'])}৳</b>\n🧾 TrxID: <code>{esc(trx)}</code>",
+                    )
+                    await message.reply_text("✅ পেআউট সম্পন্ন ও প্রুফ চ্যানেলে পোস্ট হয়েছে!")
+                else:
+                    await message.reply_text("⚠️ এই উইথড্র ইতিমধ্যেই প্রসেস করা হয়েছে।")
                 return
 
             if step == "wd_reject":
                 wid = sd["wd_id"]
                 reason = (message.text or "তথ্য সঠিক নয়").strip()
                 admin_states.pop(uid, None)
-                if db is not None:
-                    ref = db.collection("market_withdrawals").document(wid)
-                    doc = ref.get()
-                    if doc.exists:
-                        w = doc.to_dict() or {}
-                        if w.get("status") == "pending":
-                            adjust_user_wallet(int(w["user_id"]), "balance", float(w["amount"]))
-                            ref.set({"status": "rejected", "reject_reason": reason, "reviewed_at": time.time()}, merge=True)
-                            await safe_send(client, int(w["user_id"]), f"❌ উইথড্র <code>{wid}</code> রিজেক্ট হয়েছে। <b>{fmt_bdt(w['amount'])}৳</b> ওয়ালেটে রিফান্ড করা হয়েছে।\nকারণ: {esc(reason)}")
-                await message.reply_text("✅ উইথড্র রিজেক্ট ও ব্যালেন্স রিফান্ড হয়েছে।")
+                w = claim_doc_status_atomic(
+                    "market_withdrawals",
+                    wid,
+                    expected_status="pending",
+                    new_status="rejected",
+                    extra_fields={"reject_reason": reason, "reviewed_at": time.time(), "reviewed_by": uid},
+                )
+                if w:
+                    adjust_user_wallet(int(w["user_id"]), "balance", float(w["amount"]))
+                    log_audit(uid, "reject_withdraw", wid, f"Refund {fmt_bdt(w['amount'])} BDT | {reason}")
+                    await safe_send(client, int(w["user_id"]), f"❌ উইথড্র <code>{wid}</code> রিজেক্ট হয়েছে। <b>{fmt_bdt(w['amount'])}৳</b> ওয়ালেটে রিফান্ড করা হয়েছে।\nকারণ: {esc(reason)}")
+                    await message.reply_text("✅ উইথড্র রিজেক্ট ও ব্যালেন্স রিফান্ড হয়েছে।")
+                else:
+                    await message.reply_text("⚠️ এই উইথড্র ইতিমধ্যেই প্রসেস করা হয়েছে।")
                 return
 
             # ক্যাটাগরি তৈরি ধাপসমূহ
@@ -3200,57 +3740,46 @@ async def handle_private(client: Client, message: Message):
         step = st["step"]
         sd = st["data"]
 
-        # ১) সেলার ভিডিও আপলোড
+        # ১) সেলার ভিডিও আপলোড (একই মেসেজে লাইভ আপডেট — কোনো স্প্যাম মেসেজ হবে না!)
         if step == "sell_upload":
-            meta = extract_video_meta(message)
-            if not meta:
-                await message.reply_text("⚠️ শুধুমাত্র ভিডিও ফাইল পাঠান। শেষ হলে নিচের বাটনে ক্লিক করুন:", reply_markup=_sell_batch_kb())
-                return
             batch = seller_batches.get(uid)
             if not batch:
+                return
+            meta = extract_video_meta(message)
+            if not meta:
+                batch["last_note"] = "শুধুমাত্র ভিডিও ফাইল পাঠান"
+                await _notify_batch_status(client, uid, is_bulk=False)
                 return
             c = get_category(batch["cat_id"])
             if not c:
                 return
             max_b = int(c.get("max_batch", 200))
             if len(batch["videos"]) >= max_b:
-                await message.reply_text(f"⚠️ এক ব্যাচে সর্বোচ্চ {max_b}টি ভিডিও জমা দেওয়া যাবে। নিচের বাটনে চাপুন:", reply_markup=_sell_batch_kb())
+                batch["last_note"] = f"সর্বোচ্চ {max_b}টি লিমিট পূর্ণ — এখন রিভিউতে পাঠান"
+                await _notify_batch_status(client, uid, is_bulk=False)
                 return
 
             min_dur = int(c.get("min_duration", 0))
             min_sz = float(c.get("min_size_mb", 0)) * 1024 * 1024
             if (min_dur > 0 and meta["duration"] < min_dur) or (min_sz > 0 and meta["file_size"] < min_sz):
                 batch["rejected"] += 1
-                await message.reply_text(
-                    f"🚫 ভিডিওটি নিয়মের চেয়ে ছোট/কোয়ালিটি কম হওয়ায় বাদ দেওয়া হয়েছে।\n"
-                    f"✅ গৃহীত: {len(batch['videos'])} | ডুপ: {batch['dups']} | বাদ: {batch['rejected']}",
-                    reply_markup=_sell_batch_kb(),
-                )
+                batch["last_note"] = "ছোট/কোয়ালিটি কম হওয়ায় কিছু ভিডিও বাদ পড়েছে"
+                await _notify_batch_status(client, uid, is_bulk=False)
                 return
 
             fuid = meta["file_unique_id"]
             fp = make_fingerprint(meta["duration"], meta["file_size"])
             if fuid in batch["seen_uniques"] or (meta["duration"] > 0 and fp in batch["seen_fps"]) or is_video_duplicate(fuid, meta["duration"], meta["file_size"]):
                 batch["dups"] += 1
-                await message.reply_text(
-                    f"⚠️ ডুপ্লিকেট ভিডিও বাদ পড়েছে!\n"
-                    f"✅ নতুন গৃহীত: <b>{len(batch['videos'])} টি</b> | ডুপ: {batch['dups']}",
-                    reply_markup=_sell_batch_kb(),
-                )
+                batch["last_note"] = "ডুপ্লিকেট ভিডিও বাদ দেওয়া হয়েছে"
+                await _notify_batch_status(client, uid, is_bulk=False)
                 return
 
             batch["seen_uniques"].add(fuid)
             batch["seen_fps"].add(fp)
             batch["videos"].append(meta)
-            est = round(len(batch["videos"]) * float(batch["buy_price"]), 2)
-            if len(batch["videos"]) == 1 or len(batch["videos"]) % 5 == 0:
-                await message.reply_text(
-                    f"📥 <b>ভিডিও রিসিভ লাইভ স্ট্যাটাস ({esc(batch['cat_name'])})</b>\n"
-                    f"✅ গৃহীত নতুন ভিডিও: <b>{len(batch['videos'])} টি</b>\n"
-                    f"⚠️ ডুপ্লিকেট বাদ: {batch['dups']} | 🚫 অযোগ্য: {batch['rejected']}\n"
-                    f"💰 সম্ভাব্য মোট দাম: <b>{fmt_bdt(est)} টাকা</b>",
-                    reply_markup=_sell_batch_kb(),
-                )
+            batch["last_note"] = ""
+            await _notify_batch_status(client, uid, is_bulk=False)
             return
 
         if step == "buy_qty":
