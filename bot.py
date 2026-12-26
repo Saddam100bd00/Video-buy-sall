@@ -1008,26 +1008,26 @@ def _bulk_batch_kb() -> InlineKeyboardMarkup:
 
 
 async def _flush_batch_status(client: Client, uid: int, is_bulk: bool = False):
-    await asyncio.sleep(0.85)
+    await asyncio.sleep(0.9)
     key = f"{'blk' if is_bulk else 'sell'}:{uid}"
-    batch_update_tasks.pop(key, None)
-    batch = admin_bulk_batches.get(uid) if is_bulk else seller_batches.get(uid)
-    if not batch:
-        return
-    txt = _render_batch_status_text(batch, is_bulk=is_bulk)
-    kb = _bulk_batch_kb() if is_bulk else _sell_batch_kb()
-    msg_id = batch.get("status_msg_id")
-    if msg_id:
-        try:
-            await client.edit_message_text(uid, msg_id, txt, reply_markup=kb)
+    lock = batch_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        batch_update_tasks.pop(key, None)
+        batch = admin_bulk_batches.get(uid) if is_bulk else seller_batches.get(uid)
+        if not batch:
             return
-        except MessageNotModified:
-            return
-        except Exception:
-            pass
-    sent = await safe_send(client, uid, txt, reply_markup=kb)
-    if sent:
-        batch["status_msg_id"] = sent.id
+        txt = _render_batch_status_text(batch, is_bulk=is_bulk)
+        kb = _bulk_batch_kb() if is_bulk else _sell_batch_kb()
+        old_msg_id = batch.get("status_msg_id")
+        # আগের উপরের মেসেজটি ডিলিট করে সব ভিডিওর নিচে নতুন করে একটিই লাইভ মেসেজ পাঠানো
+        if old_msg_id:
+            try:
+                await client.delete_messages(uid, old_msg_id)
+            except Exception:
+                pass
+        sent = await safe_send(client, uid, txt, reply_markup=kb)
+        if sent:
+            batch["status_msg_id"] = sent.id
 
 
 async def _notify_batch_status(client: Client, uid: int, is_bulk: bool = False, force_create: bool = False):
@@ -1044,8 +1044,11 @@ async def _notify_batch_status(client: Client, uid: int, is_bulk: bool = False, 
                 if sent:
                     batch["status_msg_id"] = sent.id
                 return
-    if key not in batch_update_tasks or batch_update_tasks[key].done():
-        batch_update_tasks[key] = asyncio.create_task(_flush_batch_status(client, uid, is_bulk=is_bulk))
+    # নতুন ভিডিও এলে আগের টাইমার রিসেট করে দিই যাতে একসাথে ফরোয়ার্ড করা সব ভিডিওর নিচেই একটি মেসেজ আসে
+    prev_task = batch_update_tasks.get(key)
+    if prev_task and not prev_task.done():
+        prev_task.cancel()
+    batch_update_tasks[key] = asyncio.create_task(_flush_batch_status(client, uid, is_bulk=is_bulk))
 
 
 # ================= ৯. মেইন মেনু কিবোর্ড ও প্রিমিয়াম হোম UI =================
