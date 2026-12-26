@@ -1448,6 +1448,7 @@ async def show_admin_panel(client: Client, chat_id: int, cb: CallbackQuery = Non
                 InlineKeyboardButton("📂 ক্যাটাগরি ও প্রাইসিং", callback_data="adm_cats"),
                 InlineKeyboardButton("📤 ডাইরেক্ট স্টক আপলোড", callback_data="adm_bulk"),
             ],
+            [InlineKeyboardButton("📥 চ্যানেল থেকে অটো ইম্পোর্ট (bot.py)", callback_data="adm_imp")],
             [
                 InlineKeyboardButton("💰 গেটওয়ে ও Binance", callback_data="adm_gws"),
                 InlineKeyboardButton("⚙️ সেটিংস ও প্রটেক্ট লক", callback_data="adm_cfg"),
@@ -2550,6 +2551,80 @@ async def on_callback(client: Client, cb: CallbackQuery):
         )
         return
 
+    # --- চ্যানেল থেকে অটো ইম্পোর্ট (bot.py ব্রিজ) ---
+    if data == "adm_imp":
+        await cb.answer()
+        cats = get_categories(only_active=False)
+        if not cats:
+            await safe_edit(cb, "আগে একটি ক্যাটাগরি তৈরি করুন!", InlineKeyboardMarkup([[InlineKeyboardButton("🔙 এডমিন প্যানেল", callback_data="adm_home")]]))
+            return
+        rows = [[InlineKeyboardButton(f"📥 {c.get('name')} (স্টক: {int(c.get('stock_count', 0)):,})", callback_data=f"imp_cat|{c['cat_id']}")] for c in cats]
+        rows.append([InlineKeyboardButton("🔙 এডমিন প্যানেল", callback_data="adm_home")])
+        await safe_edit(
+            cb,
+            "📥 <b>চ্যানেল / bot.py থেকে অটো ইম্পোর্ট</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "যে ক্যাটাগরিতে সব ভিডিও যুক্ত করতে চান সেটি সিলেক্ট করুন:\n"
+            "<i>(আগে নিশ্চিত করুন প্রাইভেট চ্যানেলটিতে এই বট Admin হিসেবে যুক্ত আছে।)</i>",
+            InlineKeyboardMarkup(rows),
+        )
+        return
+
+    if data.startswith("imp_cat|"):
+        cid = data.split("|", 1)[1]
+        c = get_category(cid)
+        if not c:
+            await cb.answer("ক্যাটাগরি পাওয়া যায়নি!", show_alert=True)
+            return
+        await cb.answer()
+        admin_states[uid] = {
+            "step": "imp_wait_source",
+            "data": {"cat_id": cid, "cat_name": c.get("name", cid), "first_msg": 0, "chat_id": 0},
+        }
+        await safe_edit(
+            cb,
+            f"📥 <b>ইম্পোর্ট টার্গেট: {esc(c.get('name'))}</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "<b>২টি যেকোনো সহজ উপায়ে সোর্স দিন:</b>\n\n"
+            "1️⃣ <b>সবচেয়ে সহজ:</b> <code>bot.py</code> থেকে পাওয়া ১ লাইনের কোডটি পেস্ট করুন:\n"
+            "   যেমন: <code>-1001234567890 12 3118</code>\n\n"
+            "2️⃣ অথবা চ্যানেল থেকে <b>প্রথম ভিডিওটি</b> এখানে ফরোয়ার্ড করুন (তারপর শেষ ভিডিওটি চাইবে)।",
+            InlineKeyboardMarkup([[InlineKeyboardButton("❌ বাতিল", callback_data="adm_home")]]),
+        )
+        return
+
+    if data.startswith("imp_min|"):
+        min_m = float(data.split("|", 1)[1])
+        st = admin_states.get(uid)
+        if not st or st.get("step") != "imp_wait_min":
+            await cb.answer("সেশন শেষ! আবার শুরু করুন।", show_alert=True)
+            return
+        sd = st["data"]
+        admin_states.pop(uid, None)
+        await cb.answer("ইম্পোর্ট শুরু হচ্ছে...")
+        asyncio.create_task(
+            _run_channel_import_task(
+                client,
+                cb.message,
+                uid,
+                sd["cat_id"],
+                sd["cat_name"],
+                int(sd["chat_id"]),
+                int(sd["start_id"]),
+                int(sd["end_id"]),
+                min_m,
+            )
+        )
+        return
+
+    if data == "imp_stop":
+        if uid in channel_import_controls:
+            channel_import_controls[uid]["stop"] = True
+            await cb.answer("⏹️ ইম্পোর্ট থামানো হচ্ছে...")
+        else:
+            await cb.answer("কোনো রানিং ইম্পোর্ট নেই।")
+        return
+
     # --- গেটওয়ে ও Binance সেটিংস ---
     if data == "adm_gws":
         await cb.answer()
@@ -3005,6 +3080,182 @@ async def _commit_videos_to_stock(client: Client, cat_id: str, videos: list, sel
         )
         invalidate_categories_cache()
     return saved
+
+
+channel_import_controls = {}
+
+
+async def _run_channel_import_task(
+    client: Client,
+    status_msg,
+    admin_uid: int,
+    cat_id: str,
+    cat_name: str,
+    chat_id: int,
+    start_id: int,
+    end_id: int,
+    min_minutes: float = 0.0,
+):
+    """প্রাইভেট ব্রিজ চ্যানেল থেকে ১০০টি করে মেসেজ স্ক্যান করে ডুপ্লিকেট বাদে সরাসরি স্টকে ইম্পোর্ট করে"""
+    if db is None:
+        return
+    if admin_uid in channel_import_controls and not channel_import_controls[admin_uid].get("done"):
+        await status_msg.edit_text("⚠️ একটি চ্যানেল ইম্পোর্ট ইতিমধ্যেই চলছে!")
+        return
+
+    if start_id > end_id:
+        start_id, end_id = end_id, start_id
+    ctrl = {"stop": False, "done": False}
+    channel_import_controls[admin_uid] = ctrl
+    min_sec = int(float(min_minutes or 0) * 60)
+
+    total_ids = end_id - start_id + 1
+    scanned = 0
+    found_media = 0
+    added = 0
+    dups = 0
+    short_skip = 0
+    pending_stock_inc = 0
+    last_ui = 0.0
+
+    seen_uniques = set()
+    seen_fps = set()
+    seen_storage = set()
+
+    # বিদ্যমান storage_chat_id:msg_id ম্যাপ একবার লোড (পুনঃইম্পোর্টেও ০ ডুপ্লিকেট!)
+    try:
+        for d in db.collection("market_videos").where("storage_chat_id", "==", chat_id).stream():
+            vd = d.to_dict() or {}
+            sm = int(vd.get("storage_msg_id") or 0)
+            if sm:
+                seen_storage.add(sm)
+    except Exception:
+        pass
+
+    stop_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⏹️ ইম্পোর্ট থামান", callback_data="imp_stop")]])
+
+    async def _flush_ui(force=False):
+        nonlocal last_ui
+        now = time.time()
+        if not force and (now - last_ui) < 1.8:
+            return
+        last_ui = now
+        try:
+            await status_msg.edit_text(
+                f"📥 <b>চ্যানেল অটো ইম্পোর্ট চলছে...</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📂 ক্যাটাগরি: <b>{esc(cat_name)}</b>\n"
+                f"📊 স্ক্যান: <b>{scanned:,} / {total_ids:,}</b> (মিডিয়া: {found_media:,})\n"
+                f"✅ নতুন যুক্ত: <b>{added:,} টি</b>\n"
+                f"⚠️ ডুপ্লিকেট বাদ: <b>{dups:,} টি</b>\n"
+                f"✂️ ছোট বাদ: <b>{short_skip:,} টি</b>",
+                reply_markup=stop_kb,
+            )
+        except Exception:
+            pass
+
+    await _flush_ui(force=True)
+
+    for chunk_start in range(start_id, end_id + 1, 100):
+        if ctrl["stop"]:
+            break
+        chunk_end = min(chunk_start + 99, end_id)
+        ids = list(range(chunk_start, chunk_end + 1))
+
+        msgs = []
+        for attempt in range(2):
+            try:
+                res = await client.get_messages(chat_id, ids)
+                msgs = res if isinstance(res, list) else ([res] if res else [])
+                break
+            except FloodWait as fw:
+                await asyncio.sleep(int(getattr(fw, "value", 4)) + 2)
+            except Exception as e:
+                print(f"⚠️ channel import get_messages err ({chat_id} {chunk_start}-{chunk_end}): {e}")
+                break
+
+        for m in msgs:
+            if ctrl["stop"]:
+                break
+            if not m or getattr(m, "empty", False):
+                continue
+            meta = extract_video_meta(m)
+            if not meta:
+                continue
+            found_media += 1
+            dur = int(meta.get("duration") or 0)
+            sz = int(meta.get("file_size") or 0)
+            fuid = meta.get("file_unique_id") or ""
+            fp = make_fingerprint(dur, sz)
+            msg_id = int(m.id)
+
+            if min_sec > 0 and dur > 0 and dur < min_sec:
+                short_skip += 1
+                continue
+
+            if (
+                msg_id in seen_storage
+                or (fuid and fuid in seen_uniques)
+                or (dur > 0 and sz > 0 and fp in seen_fps)
+                or is_video_duplicate(fuid, dur, sz)
+            ):
+                dups += 1
+                continue
+
+            vid_id = f"V{uuid.uuid4().hex[:10].upper()}"
+            db.collection("market_videos").document(vid_id).set(
+                {
+                    "cat_id": cat_id,
+                    "file_id": meta["file_id"],
+                    "file_unique_id": fuid,
+                    "media_type": meta.get("media_type", "video"),
+                    "duration": dur,
+                    "file_size": sz,
+                    "storage_chat_id": chat_id,
+                    "storage_msg_id": msg_id,
+                    "seller_id": admin_uid,
+                    "active": True,
+                    "added_at": time.time(),
+                }
+            )
+            if fuid:
+                db.collection("video_uniques").document(fuid).set({"vid_id": vid_id, "cat_id": cat_id})
+                seen_uniques.add(fuid)
+            if dur > 0 and sz > 0:
+                db.collection("video_fps").document(fp).set({"vid_id": vid_id, "cat_id": cat_id})
+                seen_fps.add(fp)
+            seen_storage.add(msg_id)
+            added += 1
+            pending_stock_inc += 1
+
+        if pending_stock_inc > 0:
+            db.collection("market_categories").document(cat_id).set(
+                {"stock_count": firestore.Increment(pending_stock_inc)}, merge=True
+            )
+            invalidate_categories_cache()
+            pending_stock_inc = 0
+
+        scanned = chunk_end - start_id + 1
+        await _flush_ui()
+        await asyncio.sleep(0.35)
+
+    ctrl["done"] = True
+    log_audit(admin_uid, "channel_import", cat_id, f"added={added}, dup={dups}, short={short_skip}, ch={chat_id}")
+    hdr = "⏹️ <b>চ্যানেল ইম্পোর্ট থামানো হয়েছে!</b>" if ctrl["stop"] else "✅ <b>চ্যানেল ইম্পোর্ট সম্পন্ন!</b>"
+    try:
+        await status_msg.edit_text(
+            f"{hdr}\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"📂 ক্যাটাগরি: <b>{esc(cat_name)}</b>\n"
+            f"📊 স্ক্যান: <b>{scanned:,} / {total_ids:,}</b> (ভিডিও পাওয়া গেছে: {found_media:,})\n"
+            f"✅ নতুন স্টকে যুক্ত: <b>{added:,} টি</b>\n"
+            f"⚠️ ডুপ্লিকেট বাদ: <b>{dups:,} টি</b>\n"
+            f"✂️ ছোট বাদ: <b>{short_skip:,} টি</b>\n\n"
+            f"<i>এখনই ইউজাররা 🛒 ভিডিও কিনুন মেনু থেকে এগুলো কিনতে পারবে!</i>",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 এডমিন প্যানেল", callback_data="adm_home")]]),
+        )
+    except Exception:
+        pass
 
 
 async def _send_submission_review_card(client: Client, admin_uid: int, sub: dict):
@@ -3657,6 +3908,90 @@ async def handle_private(client: Client, message: Message):
                 save_settings({"storage_channel_id": cid})
                 admin_states.pop(uid, None)
                 await message.reply_text(f"✅ স্টোরেজ চ্যানেল <code>{cid}</code> সেট হয়েছে!")
+                return
+
+            if step == "imp_wait_source":
+                raw = (message.text or "").strip()
+                # উপায় ১: এক লাইনের কোড "-1001234567890 12 3118"
+                clean_parts = [p for p in raw.replace("|", " ").split() if p]
+                if len(clean_parts) == 3 and clean_parts[0].lstrip("-").isdigit() and clean_parts[1].isdigit() and clean_parts[2].isdigit():
+                    ch_id = int(clean_parts[0])
+                    s_id = int(clean_parts[1])
+                    e_id = int(clean_parts[2])
+                    try:
+                        await client.get_chat(ch_id)
+                    except Exception as ex:
+                        await message.reply_text(f"❌ চ্যানেল <code>{ch_id}</code> অ্যাক্সেস করা যায়নি! আগে চ্যানেলটিতে এই বটকে Admin বানান।\n<code>{esc(ex)}</code>")
+                        return
+                    sd.update({"chat_id": ch_id, "start_id": min(s_id, e_id), "end_id": max(s_id, e_id)})
+                    st["step"] = "imp_wait_min"
+                    await message.reply_text(
+                        f"✅ <b>ইম্পোর্ট রেডি!</b>\n"
+                        f"📂 ক্যাটাগরি: <b>{esc(sd['cat_name'])}</b>\n"
+                        f"📢 চ্যানেল: <code>{ch_id}</code>\n"
+                        f"🆔 মেসেজ রেঞ্জ: <b>{sd['start_id']} → {sd['end_id']}</b> ({sd['end_id'] - sd['start_id'] + 1:,} টি মেসেজ)\n\n"
+                        f"👇 মিনিমাম ভিডিও দৈর্ঘ্য সিলেক্ট করুন:",
+                        reply_markup=InlineKeyboardMarkup(
+                            [
+                                [InlineKeyboardButton("⏭️ ০ মিনিট (সব ভিডিও)", callback_data="imp_min|0")],
+                                [
+                                    InlineKeyboardButton("⏱️ ১+ মিনিট", callback_data="imp_min|1"),
+                                    InlineKeyboardButton("⏱️ ৩+ মিনিট", callback_data="imp_min|3"),
+                                ],
+                                [
+                                    InlineKeyboardButton("⏱️ ৫+ মিনিট", callback_data="imp_min|5"),
+                                    InlineKeyboardButton("⏱️ ১০+ মিনিট", callback_data="imp_min|10"),
+                                ],
+                                [InlineKeyboardButton("❌ বাতিল", callback_data="adm_home")],
+                            ]
+                        ),
+                    )
+                    return
+
+                # উপায় ২: চ্যানেল থেকে প্রথম ও শেষ ভিডিও ফরোয়ার্ড
+                if message.forward_from_chat and message.forward_from_message_id:
+                    ch_id = int(message.forward_from_chat.id)
+                    f_mid = int(message.forward_from_message_id)
+                    if not sd.get("first_msg"):
+                        sd["chat_id"] = ch_id
+                        sd["first_msg"] = f_mid
+                        await message.reply_text(f"✅ প্রথম ভিডিও ধরা হয়েছে (ID: <code>{f_mid}</code>)।\nএবার ওই একই চ্যানেল থেকে <b>শেষ ভিডিওটি</b> ফরোয়ার্ড করুন:")
+                        return
+                    if ch_id != int(sd["chat_id"]):
+                        await message.reply_text("❌ দুটি ভিডিওই একই চ্যানেল থেকে ফরোয়ার্ড করুন!")
+                        return
+                    s_id = min(int(sd["first_msg"]), f_mid)
+                    e_id = max(int(sd["first_msg"]), f_mid)
+                    sd.update({"start_id": s_id, "end_id": e_id})
+                    st["step"] = "imp_wait_min"
+                    await message.reply_text(
+                        f"✅ <b>ইম্পোর্ট রেডি!</b>\n"
+                        f"📂 ক্যাটাগরি: <b>{esc(sd['cat_name'])}</b>\n"
+                        f"📢 চ্যানেল: <code>{ch_id}</code>\n"
+                        f"🆔 মেসেজ রেঞ্জ: <b>{s_id} → {e_id}</b> ({e_id - s_id + 1:,} টি মেসেজ)\n\n"
+                        f"👇 মিনিমাম ভিডিও দৈর্ঘ্য সিলেক্ট করুন:",
+                        reply_markup=InlineKeyboardMarkup(
+                            [
+                                [InlineKeyboardButton("⏭️ ০ মিনিট (সব ভিডিও)", callback_data="imp_min|0")],
+                                [
+                                    InlineKeyboardButton("⏱️ ১+ মিনিট", callback_data="imp_min|1"),
+                                    InlineKeyboardButton("⏱️ ৩+ মিনিট", callback_data="imp_min|3"),
+                                ],
+                                [
+                                    InlineKeyboardButton("⏱️ ৫+ মিনিট", callback_data="imp_min|5"),
+                                    InlineKeyboardButton("⏱️ ১০+ মিনিট", callback_data="imp_min|10"),
+                                ],
+                                [InlineKeyboardButton("❌ বাতিল", callback_data="adm_home")],
+                            ]
+                        ),
+                    )
+                    return
+
+                await message.reply_text(
+                    "❌ সঠিক ফরম্যাটে দিন:\n"
+                    "• ১ লাইনের কোড: <code>-1001234567890 12 3118</code>\n"
+                    "• অথবা চ্যানেল থেকে প্রথম ভিডিওটি ফরোয়ার্ড করুন।"
+                )
                 return
 
             if step == "set_proof_ch_id":
